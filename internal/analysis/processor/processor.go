@@ -26,6 +26,7 @@ import (
 	"github.com/tphakala/birdnet-go/internal/conf"
 	"github.com/tphakala/birdnet-go/internal/datastore"
 	"github.com/tphakala/birdnet-go/internal/detection"
+	"github.com/tphakala/birdnet-go/internal/gpsd"
 	"github.com/tphakala/birdnet-go/internal/imageprovider"
 	"github.com/tphakala/birdnet-go/internal/logger"
 	"github.com/tphakala/birdnet-go/internal/mqtt"
@@ -112,6 +113,11 @@ type Processor struct {
 	registry   *audiocore.SourceRegistry
 	registryMu sync.RWMutex
 
+	// gpsClient supplies live GNSS coordinates when enabled in settings.
+	// nil when GPSD is disabled or failed to initialise; consumers must
+	// gate on currentLocation()'s fallback path either way.
+	gpsClient *gpsd.Client
+
 	// discoveryDebounce coalesces rapid SourceAdded events into a single
 	// HA discovery publish. Reset on each event, fires after discoveryDebounceDuration.
 	discoveryDebounce       *time.Timer
@@ -183,6 +189,23 @@ type Processor struct {
 // processing cycle without restarting the service.
 func (p *Processor) currentSettings() *conf.Settings {
 	return conf.CurrentOrFallback(p.Settings)
+}
+
+// currentLocation returns the latitude and longitude to stamp on a
+// detection. When the GPSD integration is enabled and the client holds
+// a fresh, valid fix, the live GNSS coordinates win; otherwise the
+// statically configured BirdNET location is used.
+//
+// The fallback is deliberate: a stalled receiver should not silently
+// keep tagging detections with hour-old coordinates after the platform
+// has moved (see internal/gpsd staleness handling).
+func (p *Processor) currentLocation(settings *conf.Settings) (lat, lon float64) {
+	if p.gpsClient != nil {
+		if fix, ok := p.gpsClient.CurrentFix(); ok {
+			return fix.Latitude, fix.Longitude
+		}
+	}
+	return settings.BirdNET.Latitude, settings.BirdNET.Longitude
 }
 
 type Detections struct {
@@ -429,6 +452,31 @@ func initSpeciesTracker(settings *conf.Settings, ds datastore.Interface) *specie
 	return tracker
 }
 
+// initGPSClient constructs the gpsd client when enabled in settings. The
+// client object is created here so URL parsing errors surface at startup
+// in the logs; the background reader goroutine is launched in Start().
+func (p *Processor) initGPSClient(settings *conf.Settings) {
+	if !settings.Realtime.GPS.Enabled {
+		return
+	}
+	opts := []gpsd.Option{}
+	if settings.Realtime.GPS.StaleTimeout > 0 {
+		opts = append(opts, gpsd.WithStaleTimeout(settings.Realtime.GPS.StaleTimeout))
+	}
+	client, err := gpsd.New(settings.Realtime.GPS.URL, GetLogger().Module("gpsd"), opts...)
+	if err != nil {
+		GetLogger().Error("Failed to create gpsd client, falling back to static location",
+			logger.Error(err),
+			logger.String("url", settings.Realtime.GPS.URL),
+			logger.String("operation", "gpsd_client_init"))
+		return
+	}
+	p.gpsClient = client
+	GetLogger().Info("GPSD client configured",
+		logger.String("addr", client.Addr()),
+		logger.String("operation", "gpsd_client_init"))
+}
+
 // initBirdWeatherClient initializes the BirdWeather client if enabled.
 func (p *Processor) initBirdWeatherClient(settings *conf.Settings) {
 	if !settings.Realtime.Birdweather.Enabled {
@@ -565,6 +613,10 @@ func New(settings *conf.Settings, ds datastore.Interface, bn *classifier.Orchest
 	// Initialize MQTT client if enabled in settings
 	p.initializeMQTT(settings)
 
+	// Initialize the GPSD client if enabled. The goroutine is launched
+	// from Start() alongside the other long-running services.
+	p.initGPSClient(settings)
+
 	// Start the job queue
 	p.JobQueue.Start()
 
@@ -621,6 +673,13 @@ func (p *Processor) Start() {
 
 		p.startDetectionProcessor()
 		p.startWorkerPool()
+
+		// Launch the gpsd reader if one was constructed. The client owns
+		// its own context; we hand it Background() so it survives a brief
+		// flusher cancellation but is still torn down by Stop().
+		if p.gpsClient != nil {
+			p.gpsClient.Start(context.Background())
+		}
 
 		p.flusherCtx, p.flusherCancel = context.WithCancel(context.Background())
 		p.pendingDetectionsFlusher()
@@ -1119,6 +1178,11 @@ func (p *Processor) createDetectionResult(settings *conf.Settings,
 	// Resolve audio source info from registry
 	audioSource := p.resolveAudioSource(source)
 
+	// Prefer live GNSS coordinates over the static configured location
+	// when GPSD is enabled and the latest fix is fresh; falls back to
+	// settings.BirdNET.{Latitude,Longitude} otherwise.
+	latForResult, lonForResult := p.currentLocation(settings)
+
 	return detection.Result{
 		Timestamp:   detectionTime,
 		SourceNode:  settings.Main.Name,
@@ -1131,8 +1195,8 @@ func (p *Processor) createDetectionResult(settings *conf.Settings,
 			Code:           speciesCode,
 		},
 		Confidence:     math.Round(confidence*100) / 100,
-		Latitude:       settings.BirdNET.Latitude,
-		Longitude:      settings.BirdNET.Longitude,
+		Latitude:       latForResult,
+		Longitude:      lonForResult,
 		Threshold:      settings.BirdNET.Threshold,
 		Sensitivity:    settings.BirdNET.Sensitivity,
 		ClipName:       clipName,
@@ -2467,6 +2531,12 @@ func (p *Processor) ShutdownWithContext(ctx context.Context) error {
 	// Stop the spectrogram pre-renderer
 	if p.preRenderer != nil {
 		p.preRenderer.Stop()
+	}
+
+	// Stop the gpsd client (blocking until the worker exits) so we do
+	// not leak a goroutine when the service restarts.
+	if p.gpsClient != nil {
+		p.gpsClient.Stop()
 	}
 
 	// Stop the job queue — use remaining context budget, not a hardcoded 30 seconds.

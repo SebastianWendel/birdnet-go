@@ -825,6 +825,17 @@ type RealtimeSettings struct {
 	Weather          WeatherSettings          `yaml:"weather" json:"weather"`                   // Weather provider related settings
 	SpeciesTracking  SpeciesTrackingSettings  `yaml:"speciestracking" json:"speciesTracking"`   // New species tracking settings
 	ExtendedCapture  ExtendedCaptureSettings  `yaml:"extendedcapture" json:"extendedCapture"`   // Extended capture for long calling species
+	GPS              GPSSettings              `yaml:"gps" json:"gps"`                           // GPSD (GNSS) live-location override settings
+}
+
+// GPSSettings configures an optional live GNSS-location feed via gpsd.
+// When enabled, fresh fixes override the static BirdNET latitude/longitude
+// on each detection so mobile installations (vehicles, boats) record the
+// actual capture site instead of a stale configured value. See #1371.
+type GPSSettings struct {
+	Enabled      bool          `yaml:"enabled" json:"enabled"`           // true to consume coordinates from gpsd
+	URL          string        `yaml:"url" json:"url"`                   // gpsd endpoint, e.g. "gpsd://10.70.0.1:2947"
+	StaleTimeout time.Duration `yaml:"staletimeout" json:"staleTimeout"` // max age of a fix before falling back to static lat/lon (0 → default)
 }
 
 // SpeciesAction represents a single action configuration
