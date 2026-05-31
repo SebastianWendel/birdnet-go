@@ -460,8 +460,8 @@ func (p *Processor) initGPSClient(settings *conf.Settings) {
 		return
 	}
 	opts := []gpsd.Option{}
-	if settings.Realtime.GPS.StaleTimeout > 0 {
-		opts = append(opts, gpsd.WithStaleTimeout(settings.Realtime.GPS.StaleTimeout))
+	if d := settings.Realtime.GPS.StaleTimeout.Std(); d > 0 {
+		opts = append(opts, gpsd.WithStaleTimeout(d))
 	}
 	client, err := gpsd.New(settings.Realtime.GPS.URL, GetLogger().Module("gpsd"), opts...)
 	if err != nil {
